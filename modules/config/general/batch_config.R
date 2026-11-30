@@ -20,4 +20,4 @@ BATCH_OVERWRITE_OUTPUT   <- TRUE
 # Automated Storage & Cleanup Settings (For AWS Runs)
 CLEAN_OUTPUT_ON_START <- TRUE
 CLEAN_PVOL_AFTER_RUN  <- TRUE
-PRESERVE_OUTPUT_FILES <- c("batch_results.xlsx")
+PRESERVE_OUTPUT_FILES <- c("batch_results.xlsx", "volume")  # "volume" keeps output/volume (Roost Volume runs)

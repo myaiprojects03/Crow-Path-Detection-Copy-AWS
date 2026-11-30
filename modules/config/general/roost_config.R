@@ -37,7 +37,8 @@ load_roost_preset <- function(preset_name, sensitivity = NULL) {
   preset <- ROOST_PRESETS[[preset_name]]
   
   # Determine default sensitivity bundle: custom presets default to "high_sensitivity"
-  built_ins <- c("North Bethesda KLWX", "North Bethesda TIAD", "Shirlington VA")
+  built_ins <- c("North Bethesda KLWX", "North Bethesda TIAD", "Shirlington VA",
+                 "North Bethesda Montrose KLWX", "North Bethesda Montrose TIAD")
   sens_bundle <- sensitivity
   if (is.null(sens_bundle)) {
     if (exists("DETECTION_SENSITIVITY")) {
