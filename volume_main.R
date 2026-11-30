@@ -26,7 +26,11 @@ suppressPackageStartupMessages({
   library(geosphere)
   library(suncalc)
   library(openxlsx)
+  library(aws.s3)   # same as main.R: used by bioRad::download_pvolfiles
+  library(rlang)    # same as main.R: provides %||%, which download_pvolfiles needs on R < 4.4
 })
+# Safety net in case rlang is not attached (base R has %||% only from R 4.4)
+if (!exists("%||%")) `%||%` <- function(x, y) if (is.null(x)) y else x
 
 # 2. Project configs and helpers
 source("modules/config/general/roost_config.R")     # detection defaults + all roost presets
