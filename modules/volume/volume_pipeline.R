@@ -39,6 +39,89 @@ volume_fetch_scans <- function(window, radar_id, data_dir) {
   files[!grepl("_MDM", basename(files))]
 }
 
+# --- One day in its own R process ----------------------------------------------
+# The NEXRAD file reader under bioRad leaks about 30 MB per scan, and that
+# memory is only given back when R exits. A season (~4,000 scans) would need
+# far more memory than the machine has, so each day's scans are read in a
+# short-lived R process (volume_main.R --day-worker) and only the rows come back.
+
+# Runs inside the child process: download and read one day's scans.
+# p: list built by run_volume (window, data_dir, grid settings, files to exclude).
+volume_process_day <- function(p) {
+  files <- volume_fetch_scans(p$window, RADAR_ID, p$data_dir)
+  files <- files[!basename(files) %in% p$exclude]
+  message("  ", length(files), " scan file(s)")
+
+  rows <- list(); skipped <- character(0); areas <- NULL
+  for (f in files) {
+    writeLines(basename(f), p$progress_file)   # lets the parent name a file that crashed R
+    res <- tryCatch({
+      scan <- suppressWarnings(read_scan_pixels(f, ELEVATION_DEG, NULL, p$grid_size_m,
+                                                roost_lat = ROOST_LAT, roost_lon = ROOST_LON,
+                                                reach_km = p$n_rings * p$ring_km))
+      grid <- compute_volume_grid(scan$df, ROOST_LAT, ROOST_LON, scan$radar_lat, scan$radar_lon,
+                                  n_rings = p$n_rings, ring_km = p$ring_km, grid_size_m = p$grid_size_m,
+                                  radar_suppress_km = p$suppress_km, min_dbz = p$min_dbz)
+      list(scan = scan, grid = grid, wx = weather_flag_for_scan(grid$pixels))
+    }, error = function(e) {
+      message("  Skipped ", basename(f), ": ", conditionMessage(e))
+      skipped <<- c(skipped, paste0(basename(f), " (", conditionMessage(e), ")"))
+      NULL
+    })
+    if (is.null(res)) next
+    if (is.null(areas)) areas <- res$grid$area_km2
+
+    meta <- data.frame(
+      roost          = p$roost_label,
+      radar          = RADAR_ID,
+      scan_time_utc  = format(res$scan$scan_time, "%Y-%m-%d %H:%M:%S", tz = "UTC"),
+      vcp            = res$scan$vcp,
+      weather_flag   = res$wx$flag,
+      event          = p$event,
+      event_time_utc = format(p$window$event_time, "%Y-%m-%d %H:%M:%S", tz = "UTC"),
+      compass        = COMPASS_16,
+      stringsAsFactors = FALSE
+    )
+    rows[[length(rows) + 1]] <- cbind(meta, as.data.frame(round(res$grid$sum_z, 2), check.names = FALSE))
+  }
+  list(rows = if (length(rows) > 0) do.call(rbind, rows) else NULL, skipped = skipped, areas = areas)
+}
+
+# Runs in the main process: starts the child for one day and returns its result
+# (list with rows, skipped, areas; or error). If R itself crashes on a damaged
+# file, the day is retried without that file (up to max_attempts times).
+volume_run_day_in_child <- function(p, max_attempts = 3L) {
+  rscript <- file.path(R.home("bin"), if (.Platform$OS.type == "windows") "Rscript.exe" else "Rscript")
+  main_script <- normalizePath("volume_main.R", mustWork = TRUE)
+  crashed <- character(0)
+
+  for (attempt in seq_len(max_attempts)) {
+    p$exclude       <- crashed
+    p$progress_file <- tempfile("volume_progress_", fileext = ".txt")
+    in_file  <- tempfile("volume_day_in_",  fileext = ".rds")
+    out_file <- tempfile("volume_day_out_", fileext = ".rds")
+    saveRDS(p, in_file)
+
+    status <- system2(rscript, c(shQuote(main_script), "--day-worker", shQuote(in_file), shQuote(out_file)))
+
+    res       <- if (file.exists(out_file)) readRDS(out_file) else NULL
+    last_file <- if (file.exists(p$progress_file)) readLines(p$progress_file, warn = FALSE)[1] else NA_character_
+    unlink(c(in_file, out_file, p$progress_file))
+
+    if (!is.null(res)) {
+      if (length(crashed) > 0)
+        res$skipped <- c(res$skipped, paste0(crashed, " (file crashed the radar reader)"))
+      return(res)
+    }
+    if (is.na(last_file) || last_file %in% crashed) break
+    message("  R stopped while reading ", last_file, " (exit status ", status,
+            "): retrying the day without that file")
+    crashed <- c(crashed, last_file)
+  }
+  list(error = sprintf("R process stopped (exit status %s)%s", status,
+                       if (is.na(last_file)) " before reading any scan" else paste(" while reading", last_file)))
+}
+
 # Run the volume calculation for one roost preset and date range.
 # The preset must already be loaded with load_roost_preset().
 run_volume <- function(preset_name, date_start, date_end) {
@@ -192,29 +275,27 @@ run_volume <- function(preset_name, date_start, date_end) {
                     format(window$event_time, "%H:%M", tz = "UTC"),
                     format(window$start, "%H:%M", tz = "UTC"), format(window$end, "%H:%M", tz = "UTC")))
 
-    files <- volume_fetch_scans(window, RADAR_ID, data_dir)
-    message("  ", length(files), " scan file(s)")
+    # Read the day's scans in a separate R process (see volume_run_day_in_child)
+    day_res <- volume_run_day_in_child(list(
+      preset_name = preset_name, window = window, data_dir = data_dir,
+      roost_label = roost_label, event = event, n_rings = n_rings, ring_km = ring_km,
+      grid_size_m = grid_size_m, suppress_km = suppress_km, min_dbz = min_dbz))
+    if (!is.null(day_res$error)) {
+      message("  Day failed: ", day_res$error)
+      day_log <- c(day_log, sprintf("%s: FAILED (%s) - rerun this date", day, day_res$error))
+      write_settings("running")
+      if (!keep_pvol) unlink(file.path(data_dir, format(day, "%Y"), format(day, "%m"), format(day, "%d")),
+                             recursive = TRUE)
+      next
+    }
+    if (length(day_res$skipped) > 0) skipped_scans <- c(skipped_scans, day_res$skipped)
+    day_df   <- day_res$rows
+    n_day    <- if (is.null(day_df)) 0L else nrow(day_df) %/% 16L
 
-    day_rows <- list()
-    for (f in files) {
-      res <- tryCatch({
-        scan <- suppressWarnings(read_scan_pixels(f, ELEVATION_DEG, NULL, grid_size_m,
-                                                  roost_lat = ROOST_LAT, roost_lon = ROOST_LON,
-                                                  reach_km = n_rings * ring_km))
-        grid <- compute_volume_grid(scan$df, ROOST_LAT, ROOST_LON, scan$radar_lat, scan$radar_lon,
-                                    n_rings = n_rings, ring_km = ring_km, grid_size_m = grid_size_m,
-                                    radar_suppress_km = suppress_km, min_dbz = min_dbz)
-        list(scan = scan, grid = grid, wx = weather_flag_for_scan(grid$pixels))
-      }, error = function(e) {
-        message("  Skipped ", basename(f), ": ", conditionMessage(e))
-        skipped_scans <<- c(skipped_scans, paste0(basename(f), " (", conditionMessage(e), ")"))
-        NULL
-      })
-      if (is.null(res)) next
-
+    if (n_day > 0) {
       # Bucket Areas sheet: geometry is fixed, so it is written once
       if (!areas_done) {
-        areas <- data.frame(compass = COMPASS_16, round(res$grid$area_km2, 2), check.names = FALSE)
+        areas <- data.frame(compass = COMPASS_16, round(day_res$areas, 2), check.names = FALSE)
         openxlsx::writeData(wb, "Bucket Areas",
                             sprintf("Area covered by each compass sector and distance ring (km2). Column 1 = 0-%g km from roost, column %d = %g-%g km.",
                                     ring_km, n_rings, (n_rings - 1) * ring_km, n_rings * ring_km),
@@ -224,32 +305,15 @@ run_volume <- function(preset_name, date_start, date_end) {
         areas_done <- TRUE
       }
 
-      rows <- data.frame(
-        roost          = roost_label,
-        radar          = RADAR_ID,
-        scan_time_utc  = format(res$scan$scan_time, "%Y-%m-%d %H:%M:%S", tz = "UTC"),
-        vcp            = res$scan$vcp,
-        weather_flag   = res$wx$flag,
-        event          = event,
-        event_time_utc = format(window$event_time, "%Y-%m-%d %H:%M:%S", tz = "UTC"),
-        compass        = COMPASS_16,
-        stringsAsFactors = FALSE
-      )
-      day_rows[[length(day_rows) + 1]] <- cbind(rows, as.data.frame(round(res$grid$sum_z, 2), check.names = FALSE))
-      n_scans <- n_scans + 1L
-    }
-
-    if (length(day_rows) > 0) {
-      day_df <- do.call(rbind, day_rows)
       last_row <- (if (next_row == 1L) 1L else next_row - 1L) + nrow(day_df)
       if (last_row > EXCEL_MAX_ROWS) {
         message("  Excel row limit (", EXCEL_MAX_ROWS, ") reached: stopping at ", day,
                 ". Run the remaining dates as a separate run.")
         day_log <- c(day_log, sprintf("%s: Excel row limit reached, run stopped here", day))
         row_limit_hit <- TRUE
-        n_scans <- n_scans - length(day_rows)
         break
       }
+      n_scans <- n_scans + n_day
       if (next_row == 1L) {
         openxlsx::writeData(wb, "Volume", day_df, startRow = 1, headerStyle = header_style)
         next_row <- nrow(day_df) + 2L
@@ -259,8 +323,8 @@ run_volume <- function(preset_name, date_start, date_end) {
       }
       save_wb()   # once per day, so a stopped run keeps the days already done
     }
-    day_log <- c(day_log, sprintf("%s: %d scan(s), %d row(s)", day, length(day_rows), 16L * length(day_rows)))
-    message("  Wrote ", 16L * length(day_rows), " row(s)")
+    day_log <- c(day_log, sprintf("%s: %d scan(s), %d row(s)", day, n_day, 16L * n_day))
+    message("  Wrote ", 16L * n_day, " row(s)")
     write_settings("running")
 
     if (!keep_pvol) {
