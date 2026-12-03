@@ -6,26 +6,39 @@
 # roost for every scan in the event window, and writes one Excel workbook plus
 # a settings_used file into output/volume/.
 #
-# Settings: modules/config/general/volume_config.R (roost preset, dates, window)
-#           and the roost presets in modules/config/roosts/.
+# Settings: modules/config/general/volume_config.R (roost preset, dates,
+#           months, window, parallel runs) and the roost presets in
+#           modules/config/roosts/.
 #
 # Usage (from the project root):
 #   Rscript volume_main.R
 # Optional overrides (for quick tests):
 #   Rscript volume_main.R [start YYYY-MM-DD] [end YYYY-MM-DD] ["Roost preset name"]
+# Rebuild the Excel file from the days already finished, without processing:
+#   Rscript volume_main.R --merge-only [start] [end] ["Roost preset name"]
+#
+# Long runs: start with nohup so the run survives a closed terminal, e.g.
+#   nohup Rscript volume_main.R > volume_run.log 2>&1 &
+# If the run or the machine stops, run the same command again: finished days
+# are kept and only the missing days are processed.
 #
 # Independent of main.R: does not detect streams, make maps or touch
 # output/batch_results.xlsx.
 # =============================================================================
 
-# Each day's scans are read in a child process started by the run itself:
+# Internal: each day's scans are read in a child process started by the run:
 #   Rscript volume_main.R --day-worker <input.rds> <output.rds>
-# (see volume_run_day_in_child in modules/volume/volume_pipeline.R)
-args        <- commandArgs(trailingOnly = TRUE)
-day_worker  <- length(args) >= 1 && args[1] == "--day-worker"
+args       <- commandArgs(trailingOnly = TRUE)
+day_worker <- length(args) >= 1 && args[1] == "--day-worker"
+merge_only <- length(args) >= 1 && args[1] == "--merge-only"
+if (merge_only) args <- args[-1]
 
 # 1. Setup dependencies (same as main.R; already checked by the main run)
-if (!day_worker) source("Dependencies/install_deps.R")
+if (!day_worker) {
+  source("Dependencies/install_deps.R")
+  if (!requireNamespace("processx", quietly = TRUE))       # runs the parallel day workers
+    install.packages("processx", repos = "https://cloud.r-project.org")
+}
 suppressPackageStartupMessages({
   library(bioRad)
   library(sp)
@@ -68,4 +81,8 @@ if (!preset_name %in% names(ROOST_PRESETS)) {
 load_roost_preset(preset_name)   # sets ROOST_LAT/LON, RADAR_ID, ELEVATION_DEG, RADAR_SUPPRESS_DIST_KM, ...
 
 # 4. Run
-run_volume(preset_name, date_start, date_end)
+if (merge_only) {
+  merge_volume_only(preset_name, date_start, date_end)
+} else {
+  run_volume(preset_name, date_start, date_end)
+}
